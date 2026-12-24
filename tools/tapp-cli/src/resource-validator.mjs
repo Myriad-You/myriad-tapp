@@ -121,12 +121,13 @@ function resourceDeclarations(manifest) {
 }
 
 /**
- * What the installer accepts as a name inside a package (is_safe_path_component
- * in tapp-contract). Looser than SAFE_COMPONENT, which declared paths and ids
- * must match: a module may be called _helper.js.
+ * What the installer accepts as the path of a script in a package
+ * (is_safe_path_component in tapp-contract). Looser than validateResourcePath,
+ * which declared paths must pass: a module may be called _helper.js.
  */
-function isModulePathComponent(component) {
-  return component.length <= contract.limits.tappIdLength && !component.startsWith('.') && /^[A-Za-z0-9._-]+$/.test(component)
+function isModulePath(path) {
+  return path.endsWith(MODULE_EXTENSION) && path.length <= contract.limits.resourcePathLength &&
+    path.split('/').every((component) => component.length <= contract.limits.tappIdLength && !component.startsWith('.') && /^[A-Za-z0-9._-]+$/.test(component))
 }
 
 /**
@@ -136,8 +137,7 @@ function isModulePathComponent(component) {
  */
 async function findModule(root, canonicalRoot, target) {
   for (const path of [target, `${target}${MODULE_EXTENSION}`]) {
-    if (!path.endsWith(MODULE_EXTENSION)) continue
-    if (!path.split('/').every((component) => component !== ASSET_DIRECTORY && isModulePathComponent(component))) continue
+    if (!isModulePath(path) || path.split('/').includes(ASSET_DIRECTORY)) continue
     const absolute = resolve(root, path)
     try {
       if (!(await lstat(absolute)).isFile()) continue
@@ -281,7 +281,7 @@ export async function validateProjectResources(root, manifest) {
       if (!entry.isFile()) continue
       if (!PACKAGE_JSON_OBJECT_DIRECTORIES.has(directory) && extname(entry.name) !== extension) continue
       const path = `${directory}/${entry.name}`
-      if (!validateResourcePath(path)) {
+      if (!validateResourcePath(path) && !isModulePath(path)) {
         diagnostics.push(diagnostic('error', 'invalid-resource-path', `Invalid path: ${path}`))
         continue
       }

@@ -1084,13 +1084,14 @@ describe('modules reached through require', () => {
   it('packs the direct, indirect and circular ones, and nothing that is not required', async () => {
     const root = await project('modules', {
       'main.js': "globalThis.answer = require('./_helper.js')",
-      '_helper.js': "module.exports = require('./lib/deep').value",
+      '_helper.js': "module.exports = require('./lib/deep').value + require('./page/_part.js')",
+      'page/_part.js': 'module.exports = 0',
       'lib/deep.js': "require('../_helper.js'); exports.value = 42 // require('./commented.js')",
       'lib/unused.js': 'module.exports = 0',
     })
     const result = await packProject(root)
     assert.deepEqual(result.report.diagnostics, [])
-    assert.deepEqual(listZipEntries(await readFile(result.outputPath)), ['_helper.js', 'lib/deep.js', 'main.js', 'manifest.json'])
+    assert.deepEqual(listZipEntries(await readFile(result.outputPath)), ['_helper.js', 'lib/deep.js', 'main.js', 'manifest.json', 'page/_part.js'])
   })
 
   it('fails when one is missing, also behind another module', async () => {
@@ -1114,6 +1115,8 @@ describe('modules reached through require', () => {
     const linkedDirectory = await project('module-link-directory', { 'main.js': "require('./linked/real.js')" })
     await symlink(outside, join(linkedDirectory, 'linked'))
     await rejected(linkedDirectory, 'missing-module')
+    const long = `${'a'.repeat(90)}/${'b'.repeat(90)}/${'c'.repeat(90)}/a.js`
+    await rejected(await project('module-long', { 'main.js': `require('./${long}')`, [long]: '' }), 'missing-module')
     const linkedLoop = await project('module-link-loop', { 'main.js': "require('./loop/a.js')" })
     await symlink('loop', join(linkedLoop, 'loop'))
     await rejected(linkedLoop, 'missing-module')
