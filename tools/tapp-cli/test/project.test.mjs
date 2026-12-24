@@ -13,6 +13,7 @@ import {
   packProject,
   permissionCatalog,
 } from '../src/project.mjs'
+import { generateModuleRuntime } from '../scripts/module-runtime.mjs'
 import { usesGamePackageLimits } from '../src/resource-validator.mjs'
 import { listZipEntries } from '../src/zip.mjs'
 import { findTappRoot } from '../scripts/myriad-source.mjs'
@@ -1047,5 +1048,82 @@ describe('older category names', () => {
     assert.equal(usesGamePackageLimits({ category: 'dev', ...runtime }), true)
     assert.equal(usesGamePackageLimits({ category: 'tools', ...runtime }), false)
     assert.equal(usesGamePackageLimits({ category: 'toString', ...runtime }), false)
+  })
+})
+
+describe('modules reached through require', () => {
+  /** A page Tapp of the given files, whose entry is main.js. */
+  async function project(name, files) {
+    const root = await temporaryDirectory(name)
+    const manifest = {
+      id: 'com.example.modules',
+      name: 'Modules',
+      version: '1.0.0',
+      minSystemVersion: '0.2.1',
+      description: 'Files a layer entry requires',
+      category: 'developer',
+      author: { name: 'Example' },
+      permissions: [],
+      page: { entry: 'main.js' },
+    }
+    for (const [path, content] of Object.entries({ 'manifest.json': JSON.stringify(manifest), ...files })) {
+      await mkdir(dirname(join(root, path)), { recursive: true })
+      await writeFile(join(root, path), content)
+    }
+    return root
+  }
+
+  async function rejected(root, code, file = 'main.js') {
+    const { diagnostics } = await inspectProject(root)
+    assert.deepEqual(diagnostics.map((entry) => [entry.severity, entry.code, entry.file]), [['error', code, file]])
+    const output = join(root, 'out.tapp')
+    await assert.rejects(packProject(root, output), /Project validation failed/)
+    await assert.rejects(access(output))
+  }
+
+  it('packs the direct, indirect and circular ones, and nothing that is not required', async () => {
+    const root = await project('modules', {
+      'main.js': "globalThis.answer = require('./helper.js')",
+      'helper.js': "module.exports = require('./lib/deep').value",
+      'lib/deep.js': "require('../helper.js'); exports.value = 42 // require('./commented.js')",
+      'lib/unused.js': 'module.exports = 0',
+    })
+    const result = await packProject(root)
+    assert.deepEqual(result.report.diagnostics, [])
+    assert.deepEqual(listZipEntries(await readFile(result.outputPath)), ['helper.js', 'lib/deep.js', 'main.js', 'manifest.json'])
+  })
+
+  it('fails when one is missing, also behind another module', async () => {
+    await rejected(await project('module-missing', { 'main.js': "require('./helper.js')" }), 'missing-module')
+    await rejected(await project('module-missing-behind', {
+      'main.js': "require('./helper.js')",
+      'helper.js': "require('./gone.js')",
+    }), 'missing-module', 'helper.js')
+  })
+
+  it('fails on what the installer does not take for a module', async () => {
+    const outside = await temporaryDirectory('module-outside')
+    await writeFile(join(outside, 'real.js'), '')
+    await rejected(await project('module-escape', { 'main.js': "require('../real.js')" }), 'invalid-module-path')
+    await rejected(await project('module-json', { 'main.js': "require('./data.json')", 'data.json': '{}' }), 'missing-module')
+    await rejected(await project('module-asset', { 'main.js': "require('./assets/a.js')", 'assets/a.js': '' }), 'missing-module')
+    await rejected(await project('module-case', { 'main.js': "require('./Helper.js')", 'helper.js': '' }), 'missing-module')
+    const linkedFile = await project('module-link', { 'main.js': "require('./linked.js')" })
+    await symlink(join(outside, 'real.js'), join(linkedFile, 'linked.js'))
+    await rejected(linkedFile, 'missing-module')
+    const linkedDirectory = await project('module-link-directory', { 'main.js': "require('./linked/real.js')" })
+    await symlink(outside, join(linkedDirectory, 'linked'))
+    await rejected(linkedDirectory, 'missing-module')
+  })
+
+  it('holds them to the resource size limit', async () => {
+    const root = await project('module-size', { 'main.js': "require('./big.js')", 'big.js': '' })
+    await truncate(join(root, 'big.js'), generatedContract().limits.resourceBytes + 1)
+    const { diagnostics } = await inspectProject(root)
+    assert.deepEqual(diagnostics.map(({ code }) => code), ['resource-too-large'])
+  })
+
+  upstreamIt('reads require as the sandbox does', async () => {
+    assert.equal(await readFile(join(packageRoot, 'src/generated/module-runtime.mjs'), 'utf8'), await generateModuleRuntime(tappRoot))
   })
 })

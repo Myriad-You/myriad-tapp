@@ -1,5 +1,6 @@
 import { access, lstat, realpath, readdir, readFile, stat } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { extractRequireRequests, resolveModulePath } from './generated/module-runtime.mjs'
 
 const contract = JSON.parse(
   await readFile(new URL('./generated/contract.json', import.meta.url), 'utf8'),
@@ -11,6 +12,7 @@ const PACKAGE_JSON_OBJECT_DIRECTORIES = new Set(contract.rules.packageJsonObject
 const PACKAGE_RESOURCE_FILE_LIMITS = contract.rules.packageResourceFileLimits
 const PACKAGE_RESOURCE_BYTE_LIMITS = contract.rules.packageResourceByteLimits
 const ASSET_DIRECTORY = contract.rules.assetDirectory
+const MODULE_EXTENSION = contract.rules.resourceExtensions.coreEntry
 const SAFE_COMPONENT = new RegExp(contract.patterns.safeComponent)
 
 function diagnostic(severity, code, message, file = 'manifest.json', line, column) {
@@ -116,6 +118,61 @@ function resourceDeclarations(manifest) {
     for (const field of AGENT_SCHEMA_FIELDS) add(interaction?.[field], 'agentSchema', contract.rules.resourceExtensions.agentSchema)
   }
   return declarations
+}
+
+/**
+ * The package path of the module a `require` names, or undefined when the
+ * installer would not find one there: it takes only regular `.js` files with
+ * portable names outside `assets/`, spelled exactly as on disk, and lets the
+ * extension be left out.
+ */
+async function findModule(root, canonicalRoot, target) {
+  for (const path of [target, `${target}${MODULE_EXTENSION}`]) {
+    if (extname(path) !== MODULE_EXTENSION || !validateResourcePath(path)) continue
+    if (path.split('/').includes(ASSET_DIRECTORY)) continue
+    const absolute = resolve(root, path)
+    try {
+      if (!(await lstat(absolute)).isFile()) continue
+      // Resolves links in the directories on the way, and gives the name as it is on
+      // disk: ./Helper.js finds helper.js here but not on the server.
+      if ((await realpath(absolute)) === join(canonicalRoot, ...path.split('/'))) return path
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
+    }
+  }
+  return undefined
+}
+
+/**
+ * Follows static `require` calls from the scripts already in the package and
+ * adds every module they reach. The installer checks each script it unpacks the
+ * same way, so a request that leads nowhere is an error here too.
+ */
+async function collectRequiredModules(root, canonicalRoot, packagePaths, limits, diagnostics) {
+  const queue = [...packagePaths].filter((path) => extname(path) === MODULE_EXTENSION && !path.startsWith(`${ASSET_DIRECTORY}/`))
+  // Grows while it is walked; packagePaths keeps a module from being queued twice.
+  for (const path of queue) {
+    const source = await readFile(resolve(root, path), 'utf8')
+    for (const request of new Set(extractRequireRequests(source))) {
+      const target = resolveModulePath(path, request)
+      if (target === null) {
+        diagnostics.push(diagnostic('error', 'invalid-module-path', `require('${request}') leaves the package`, path))
+        continue
+      }
+      const module = await findModule(root, canonicalRoot, target)
+      if (module === undefined) {
+        diagnostics.push(diagnostic('error', 'missing-module', `require('${request}') does not name a ${MODULE_EXTENSION} file in the project. Use a relative path; node_modules, JSON files and links are not supported.`, path))
+        continue
+      }
+      if (packagePaths.has(module)) continue
+      packagePaths.add(module)
+      if ((await stat(resolve(root, module))).size > limits.resourceBytes) {
+        diagnostics.push(diagnostic('error', 'resource-too-large', `${module} exceeds ${formatBytes(limits.resourceBytes)}`))
+        continue
+      }
+      queue.push(module)
+    }
+  }
 }
 
 export async function validateProjectResources(root, manifest) {
@@ -241,5 +298,6 @@ export async function validateProjectResources(root, manifest) {
       packagePaths.add(path)
     }
   }
+  await collectRequiredModules(root, canonicalRoot, packagePaths, limits, diagnostics)
   return { diagnostics, packageFiles: [...packagePaths].sort() }
 }

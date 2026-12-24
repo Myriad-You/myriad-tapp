@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
+import { generateModuleRuntime } from './module-runtime.mjs'
 import { findTappRoot } from './myriad-source.mjs'
 import { generateTappSdkDts } from './sdk-dts.mjs'
 
@@ -24,6 +25,7 @@ const outputPath = resolve(generatedDir, 'contract.json')
 const schemaPath = resolve(generatedDir, 'manifest.schema.json')
 const capabilityPath = resolve(generatedDir, 'capability-profiles.json')
 const sdkDtsPath = resolve(generatedDir, 'tapp-sdk.d.ts')
+const moduleRuntimePath = resolve(generatedDir, 'module-runtime.mjs')
 
 const { stdout } = await execFileAsync(
   'cargo',
@@ -82,9 +84,11 @@ await writeFile(outputPath, `${JSON.stringify(contract, null, 2)}\n`)
 await writeFile(schemaPath, `${JSON.stringify(manifestSchema, null, 2)}\n`)
 await writeFile(capabilityPath, `${JSON.stringify(capabilities, null, 2)}\n`)
 await writeFile(sdkDtsPath, sdkDts.endsWith('\n') ? sdkDts : `${sdkDts}\n`)
+await writeFile(moduleRuntimePath, await generateModuleRuntime(repoRoot))
 console.log(
   `Wrote TApp contract with ${Object.keys(actions).length} actions, ${Object.keys(permissionLevels).length} permissions, and ${capabilities.deniedActions.headless.length} headless-denied actions to ${outputPath}`,
 )
 console.log(`Wrote Manifest JSON Schema to ${schemaPath}`)
 console.log(`Wrote capability profiles to ${capabilityPath}`)
 console.log(`Wrote sandbox SDK types to ${sdkDtsPath}`)
+console.log(`Wrote module rules to ${moduleRuntimePath}`)
