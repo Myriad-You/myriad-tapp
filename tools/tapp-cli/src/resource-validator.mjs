@@ -121,15 +121,23 @@ function resourceDeclarations(manifest) {
 }
 
 /**
+ * What the installer accepts as a name inside a package (is_safe_path_component
+ * in tapp-contract). Looser than SAFE_COMPONENT, which declared paths and ids
+ * must match: a module may be called _helper.js.
+ */
+function isModulePathComponent(component) {
+  return component.length <= contract.limits.tappIdLength && !component.startsWith('.') && /^[A-Za-z0-9._-]+$/.test(component)
+}
+
+/**
  * The package path of the module a `require` names, or undefined when the
- * installer would not find one there: it takes only regular `.js` files with
- * portable names outside `assets/`, spelled exactly as on disk, and lets the
- * extension be left out.
+ * installer would not find one there: it takes only regular `.js` files outside
+ * `assets/`, spelled exactly as on disk, and lets the extension be left out.
  */
 async function findModule(root, canonicalRoot, target) {
   for (const path of [target, `${target}${MODULE_EXTENSION}`]) {
-    if (extname(path) !== MODULE_EXTENSION || !validateResourcePath(path)) continue
-    if (path.split('/').includes(ASSET_DIRECTORY)) continue
+    if (!path.endsWith(MODULE_EXTENSION)) continue
+    if (!path.split('/').every((component) => component !== ASSET_DIRECTORY && isModulePathComponent(component))) continue
     const absolute = resolve(root, path)
     try {
       if (!(await lstat(absolute)).isFile()) continue
@@ -137,7 +145,7 @@ async function findModule(root, canonicalRoot, target) {
       // disk: ./Helper.js finds helper.js here but not on the server.
       if ((await realpath(absolute)) === join(canonicalRoot, ...path.split('/'))) return path
     } catch (error) {
-      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error
+      if (!['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) throw error
     }
   }
   return undefined
@@ -152,7 +160,14 @@ async function collectRequiredModules(root, canonicalRoot, packagePaths, limits,
   const queue = [...packagePaths].filter((path) => extname(path) === MODULE_EXTENSION && !path.startsWith(`${ASSET_DIRECTORY}/`))
   // Grows while it is walked; packagePaths keeps a module from being queued twice.
   for (const path of queue) {
-    const source = await readFile(resolve(root, path), 'utf8')
+    let source
+    try {
+      source = new TextDecoder('utf-8', { fatal: true }).decode(await readFile(resolve(root, path)))
+    } catch (error) {
+      if (error.code !== 'ERR_ENCODING_INVALID_ENCODED_DATA') throw error
+      diagnostics.push(diagnostic('error', 'invalid-module', `${path} is not UTF-8 text`, path))
+      continue
+    }
     for (const request of new Set(extractRequireRequests(source))) {
       const target = resolveModulePath(path, request)
       if (target === null) {
