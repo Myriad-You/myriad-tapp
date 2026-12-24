@@ -126,6 +126,8 @@ in automation to keep the selected binary explicit.
 
 - strict Manifest fields including Widget settings/refresh, AI, events, Agent and Data Exchange;
 - declared paths, extensions, missing files, Agent schemas, i18n and asset quotas;
+- static `require('./file.js')` calls: every module they reach goes into the package,
+  and one that names no `.js` file in the project is an error, as it is on install;
 - symlink containment: declared resources and auto-included `i18n/`, `page/`,
   `schemas/` directories must be regular files inside the project root;
 - permission names and permissions inferred from static `Tapp.*` calls;
@@ -152,6 +154,7 @@ Generated editor assets under `src/generated/`:
 - `manifest.schema.json` — JSON Schema for `manifest.json`
 - `capability-profiles.json` — Page/Widget/headless profile data
 - `tapp-sdk.d.ts` — sandbox `window.Tapp` types for editor tooling
+- `module-runtime.mjs` — the sandbox's own `require` rules, from `runtime/src/moduleRuntime.ts`
 
 `init` copies `tapp-sdk.d.ts` into `types/` and adds a `jsconfig.json` + triple-slash
 reference so editors understand `Tapp.*` without a full npm SDK package. Those local
@@ -183,7 +186,8 @@ npm run sync-contract
 ```
 
 Run this command after changing `crates/tapp-contract` (Manifest types or
-contract rules) or `shared/tapp_sandbox_contract.json`. Templates and ZIP
+contract rules), `shared/tapp_sandbox_contract.json` or
+`runtime/src/moduleRuntime.ts`. Templates and ZIP
 packaging remain handwritten; validation consumes `src/generated/contract.json`.
 
 `sync-contract` is a repository-maintainer command. It is run by

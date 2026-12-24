@@ -1,5 +1,6 @@
 import { access, lstat, realpath, readdir, readFile, stat } from 'node:fs/promises'
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { extractRequireRequests, resolveModulePath } from './generated/module-runtime.mjs'
 
 const contract = JSON.parse(
   await readFile(new URL('./generated/contract.json', import.meta.url), 'utf8'),
@@ -11,6 +12,7 @@ const PACKAGE_JSON_OBJECT_DIRECTORIES = new Set(contract.rules.packageJsonObject
 const PACKAGE_RESOURCE_FILE_LIMITS = contract.rules.packageResourceFileLimits
 const PACKAGE_RESOURCE_BYTE_LIMITS = contract.rules.packageResourceByteLimits
 const ASSET_DIRECTORY = contract.rules.assetDirectory
+const MODULE_EXTENSION = contract.rules.resourceExtensions.coreEntry
 const SAFE_COMPONENT = new RegExp(contract.patterns.safeComponent)
 
 function diagnostic(severity, code, message, file = 'manifest.json', line, column) {
@@ -118,6 +120,76 @@ function resourceDeclarations(manifest) {
   return declarations
 }
 
+/**
+ * What the installer accepts as the path of a script in a package
+ * (is_safe_path_component in tapp-contract). Looser than validateResourcePath,
+ * which declared paths must pass: a module may be called _helper.js.
+ */
+function isModulePath(path) {
+  return path.endsWith(MODULE_EXTENSION) && path.length <= contract.limits.resourcePathLength &&
+    path.split('/').every((component) => component.length <= contract.limits.tappIdLength && !component.startsWith('.') && /^[A-Za-z0-9._-]+$/.test(component))
+}
+
+/**
+ * The package path of the module a `require` names, or undefined when the
+ * installer would not find one there: it takes only regular `.js` files outside
+ * `assets/`, spelled exactly as on disk, and lets the extension be left out.
+ */
+async function findModule(root, canonicalRoot, target) {
+  for (const path of [target, `${target}${MODULE_EXTENSION}`]) {
+    if (!isModulePath(path) || path.split('/').includes(ASSET_DIRECTORY)) continue
+    const absolute = resolve(root, path)
+    try {
+      if (!(await lstat(absolute)).isFile()) continue
+      // Resolves links in the directories on the way, and gives the name as it is on
+      // disk: ./Helper.js finds helper.js here but not on the server.
+      if ((await realpath(absolute)) === join(canonicalRoot, ...path.split('/'))) return path
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) throw error
+    }
+  }
+  return undefined
+}
+
+/**
+ * Follows static `require` calls from the scripts already in the package and
+ * adds every module they reach. The installer checks each script it unpacks the
+ * same way, so a request that leads nowhere is an error here too.
+ */
+async function collectRequiredModules(root, canonicalRoot, packagePaths, limits, diagnostics) {
+  const queue = [...packagePaths].filter((path) => extname(path) === MODULE_EXTENSION && !path.startsWith(`${ASSET_DIRECTORY}/`))
+  // Grows while it is walked; packagePaths keeps a module from being queued twice.
+  for (const path of queue) {
+    let source
+    try {
+      source = new TextDecoder('utf-8', { fatal: true }).decode(await readFile(resolve(root, path)))
+    } catch (error) {
+      if (error.code !== 'ERR_ENCODING_INVALID_ENCODED_DATA') throw error
+      diagnostics.push(diagnostic('error', 'invalid-module', `${path} is not UTF-8 text`, path))
+      continue
+    }
+    for (const request of new Set(extractRequireRequests(source))) {
+      const target = resolveModulePath(path, request)
+      if (target === null) {
+        diagnostics.push(diagnostic('error', 'invalid-module-path', `require('${request}') leaves the package`, path))
+        continue
+      }
+      const module = await findModule(root, canonicalRoot, target)
+      if (module === undefined) {
+        diagnostics.push(diagnostic('error', 'missing-module', `require('${request}') does not name a ${MODULE_EXTENSION} file in the project. Use a relative path; node_modules, JSON files and links are not supported.`, path))
+        continue
+      }
+      if (packagePaths.has(module)) continue
+      packagePaths.add(module)
+      if ((await stat(resolve(root, module))).size > limits.resourceBytes) {
+        diagnostics.push(diagnostic('error', 'resource-too-large', `${module} exceeds ${formatBytes(limits.resourceBytes)}`))
+        continue
+      }
+      queue.push(module)
+    }
+  }
+}
+
 export async function validateProjectResources(root, manifest) {
   const diagnostics = []
   const declarations = resourceDeclarations(manifest)
@@ -209,7 +281,7 @@ export async function validateProjectResources(root, manifest) {
       if (!entry.isFile()) continue
       if (!PACKAGE_JSON_OBJECT_DIRECTORIES.has(directory) && extname(entry.name) !== extension) continue
       const path = `${directory}/${entry.name}`
-      if (!validateResourcePath(path)) {
+      if (!validateResourcePath(path) && !isModulePath(path)) {
         diagnostics.push(diagnostic('error', 'invalid-resource-path', `Invalid path: ${path}`))
         continue
       }
@@ -241,5 +313,6 @@ export async function validateProjectResources(root, manifest) {
       packagePaths.add(path)
     }
   }
+  await collectRequiredModules(root, canonicalRoot, packagePaths, limits, diagnostics)
   return { diagnostics, packageFiles: [...packagePaths].sort() }
 }

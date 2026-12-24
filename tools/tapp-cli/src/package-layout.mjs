@@ -23,8 +23,8 @@ export function manifestLayerEntries(manifest) {
 /**
  * Expected relative package paths for a disk project after validation.
  *
- * 只列 manifest 声明的层入口与层资源。入口 require 进来的文件属于包内实现，
- * 由安装时扫描登记，不需要作者在 manifest 里逐个声明。
+ * 只列 manifest 声明的层入口与层资源。入口 require 进来的文件不需要作者在 manifest
+ * 里逐个声明，由 validateProjectResources 沿 require 收齐，经 extraPaths 传进来。
  *
  * @param {object} options
  * @param {object} options.manifest
